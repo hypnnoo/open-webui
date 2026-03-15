@@ -3,18 +3,24 @@
 	import { showSidebar } from '$lib/stores';
 	import {
 		getDashboard,
+		getJob,
 		launchFactory,
+		cancelJob,
 		type DashboardResponse,
 		type Job,
 		type ServiceStatus
 	} from '$lib/apis/aios';
 
 	let dashboard: DashboardResponse | null = null;
-	let selectedJob: Job | null = null;
+	let selectedJobId: string | null = null;
+	let liveJob: Job | null = null;
 	let launching: string | null = null;
+	let cancelling: string | null = null;
 	let error: string | null = null;
 	let lastUpdated: Date | null = null;
-	let interval: ReturnType<typeof setInterval>;
+
+	let dashboardInterval: ReturnType<typeof setInterval>;
+	let liveJobInterval: ReturnType<typeof setInterval>;
 
 	const FACTORIES = [
 		{ key: 'roblox', label: 'Roblox Game', icon: '🎮', service: 'roblox' },
@@ -22,47 +28,112 @@
 		{ key: 'automation', label: 'Automation', icon: '⚙️', service: 'automation' }
 	];
 
+	const TERMINAL_STATUSES = new Set(['success', 'failed', 'failed_to_start', 'cancelled']);
+
+	// ── Dashboard polling ─────────────────────────────────────────────────────
+
 	async function refresh() {
 		try {
 			dashboard = await getDashboard();
 			lastUpdated = new Date();
 			error = null;
-		} catch (e) {
+			// Keep liveJob in sync with latest snapshot if it's in a terminal state
+			if (liveJob && TERMINAL_STATUSES.has(liveJob.status)) {
+				stopLivePolling();
+			}
+		} catch {
 			error = 'Gateway unreachable — is AI_OS running? (python start.py)';
 		}
 	}
 
+	// ── Job detail live polling ───────────────────────────────────────────────
+
+	async function pollLiveJob() {
+		if (!selectedJobId) return;
+		try {
+			liveJob = await getJob(selectedJobId);
+			// Stop polling once the job reaches a terminal state
+			if (TERMINAL_STATUSES.has(liveJob.status)) {
+				stopLivePolling();
+				await refresh(); // pull fresh dashboard so table badge updates
+			}
+		} catch {
+			// job may have disappeared — silently ignore
+		}
+	}
+
+	function startLivePolling(jobId: string) {
+		stopLivePolling();
+		selectedJobId = jobId;
+		liveJob = null;
+		pollLiveJob(); // immediate first fetch
+		liveJobInterval = setInterval(pollLiveJob, 2000);
+	}
+
+	function stopLivePolling() {
+		clearInterval(liveJobInterval);
+	}
+
+	function selectJob(job: Job) {
+		if (selectedJobId === job.job_id) {
+			// Deselect
+			selectedJobId = null;
+			liveJob = null;
+			stopLivePolling();
+		} else {
+			startLivePolling(job.job_id);
+		}
+	}
+
+	// ── Factory launch ────────────────────────────────────────────────────────
+
 	async function launch(factory: string) {
 		launching = factory;
 		try {
-			await launchFactory(factory);
+			const job = await launchFactory(factory);
 			await refresh();
-		} catch (e) {
+			// Auto-expand the new job
+			startLivePolling(job.job_id);
+		} catch {
 			error = `Failed to launch ${factory}`;
 		} finally {
 			launching = null;
 		}
 	}
 
+	// ── Job cancel ────────────────────────────────────────────────────────────
+
+	async function cancel(jobId: string) {
+		cancelling = jobId;
+		try {
+			await cancelJob(jobId);
+			await pollLiveJob();
+			await refresh();
+		} catch (e: unknown) {
+			error = e instanceof Error ? e.message : 'Cancel failed';
+		} finally {
+			cancelling = null;
+		}
+	}
+
+	// ── Helpers ───────────────────────────────────────────────────────────────
+
+	function statusDot(status: ServiceStatus['status']) {
+		return status === 'up' ? 'bg-green-400' : status === 'down' ? 'bg-red-500' : 'bg-yellow-400';
+	}
+
 	function statusColor(status: ServiceStatus['status']) {
 		return status === 'up' ? 'text-green-400' : status === 'down' ? 'text-red-400' : 'text-yellow-400';
 	}
 
-	function statusDot(status: ServiceStatus['status']) {
-		return status === 'up'
-			? 'bg-green-400'
-			: status === 'down'
-				? 'bg-red-500'
-				: 'bg-yellow-400';
-	}
-
 	function jobBadge(status: Job['status']) {
 		const map: Record<string, string> = {
-			success: 'bg-green-500/20 text-green-400',
-			running: 'bg-blue-500/20 text-blue-400',
-			created: 'bg-gray-500/20 text-gray-400',
-			failed: 'bg-red-500/20 text-red-400',
-			failed_to_start: 'bg-red-500/20 text-red-400'
+			success:        'bg-green-500/20 text-green-400',
+			running:        'bg-blue-500/20 text-blue-400 animate-pulse',
+			created:        'bg-gray-500/20 text-gray-400',
+			failed:         'bg-red-500/20 text-red-400',
+			failed_to_start:'bg-red-500/20 text-red-400',
+			cancelled:      'bg-yellow-500/20 text-yellow-400'
 		};
 		return map[status] ?? 'bg-gray-500/20 text-gray-400';
 	}
@@ -75,18 +146,22 @@
 		return `${Math.floor(diff / 86400)}d ago`;
 	}
 
+	// ── Lifecycle ─────────────────────────────────────────────────────────────
+
 	onMount(() => {
 		refresh();
-		interval = setInterval(refresh, 5000);
+		dashboardInterval = setInterval(refresh, 5000);
 	});
 
-	onDestroy(() => clearInterval(interval));
+	onDestroy(() => {
+		clearInterval(dashboardInterval);
+		stopLivePolling();
+	});
 </script>
 
 <div
-	class="flex flex-col h-screen overflow-y-auto bg-gray-950 text-gray-100 px-6 py-6 transition-all duration-200 {$showSidebar
-		? 'md:max-w-[calc(100%-var(--sidebar-width))]'
-		: ''} w-full"
+	class="flex flex-col h-screen overflow-y-auto bg-gray-950 text-gray-100 px-6 py-6 transition-all duration-200
+		{$showSidebar ? 'md:max-w-[calc(100%-var(--sidebar-width))]' : ''} w-full"
 >
 	<!-- Header -->
 	<div class="flex items-center justify-between mb-6">
@@ -94,7 +169,7 @@
 			<h1 class="text-2xl font-semibold tracking-tight">AI_OS Control Center</h1>
 			<p class="text-sm text-gray-500 mt-0.5">
 				{#if lastUpdated}
-					Last updated {relativeTime(lastUpdated.toISOString())} · auto-refreshes every 5s
+					Updated {relativeTime(lastUpdated.toISOString())} · auto-refreshes every 5s
 				{:else}
 					Connecting to gateway...
 				{/if}
@@ -110,8 +185,9 @@
 
 	<!-- Error banner -->
 	{#if error}
-		<div class="mb-4 px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-sm">
-			{error}
+		<div class="mb-4 px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-sm flex items-center justify-between">
+			<span>{error}</span>
+			<button on:click={() => (error = null)} class="ml-4 text-red-400/60 hover:text-red-400">✕</button>
 		</div>
 	{/if}
 
@@ -181,45 +257,78 @@
 							<th class="text-left px-4 py-2.5 text-xs text-gray-500 font-medium">Status</th>
 							<th class="text-left px-4 py-2.5 text-xs text-gray-500 font-medium">Started</th>
 							<th class="text-left px-4 py-2.5 text-xs text-gray-500 font-medium">PID</th>
+							<th class="px-4 py-2.5"></th>
 						</tr>
 					</thead>
 					<tbody>
 						{#each dashboard.recent_jobs as job}
+							{@const isSelected = selectedJobId === job.job_id}
+							{@const displayJob = isSelected && liveJob ? liveJob : job}
 							<tr
-								class="border-b border-gray-800/50 hover:bg-gray-800/40 cursor-pointer transition"
-								on:click={() => (selectedJob = selectedJob?.job_id === job.job_id ? null : job)}
+								class="border-b border-gray-800/50 hover:bg-gray-800/40 cursor-pointer transition
+									{isSelected ? 'bg-gray-800/30' : ''}"
+								on:click={() => selectJob(job)}
 							>
-								<td class="px-4 py-2.5 text-gray-300 font-mono text-xs">{job.service}</td>
-								<td class="px-4 py-2.5 text-gray-400 text-xs">{job.action}</td>
+								<td class="px-4 py-2.5 text-gray-300 font-mono text-xs">{displayJob.service}</td>
+								<td class="px-4 py-2.5 text-gray-400 text-xs">{displayJob.action}</td>
 								<td class="px-4 py-2.5">
-									<span class="px-2 py-0.5 rounded-md text-xs font-medium {jobBadge(job.status)}">
-										{job.status}
+									<span class="px-2 py-0.5 rounded-md text-xs font-medium {jobBadge(displayJob.status)}">
+										{displayJob.status}
 									</span>
 								</td>
-								<td class="px-4 py-2.5 text-gray-500 text-xs">{relativeTime(job.created_at)}</td>
-								<td class="px-4 py-2.5 text-gray-600 font-mono text-xs">{job.pid ?? '—'}</td>
+								<td class="px-4 py-2.5 text-gray-500 text-xs">{relativeTime(displayJob.created_at)}</td>
+								<td class="px-4 py-2.5 text-gray-600 font-mono text-xs">{displayJob.pid ?? '—'}</td>
+								<td class="px-4 py-2.5 text-right">
+									{#if displayJob.status === 'running'}
+										<button
+											on:click|stopPropagation={() => cancel(displayJob.job_id)}
+											disabled={cancelling === displayJob.job_id}
+											class="text-xs px-2 py-1 rounded bg-red-500/10 hover:bg-red-500/20
+												text-red-400 border border-red-500/20 transition
+												disabled:opacity-40 disabled:cursor-not-allowed"
+										>
+											{cancelling === displayJob.job_id ? 'Stopping...' : 'Cancel'}
+										</button>
+									{/if}
+								</td>
 							</tr>
-							{#if selectedJob?.job_id === job.job_id}
-								<tr class="bg-gray-900/80">
-									<td colspan="5" class="px-4 py-4">
+
+							<!-- Expanded job detail -->
+							{#if isSelected}
+								<tr class="bg-gray-900/60 border-b border-gray-800/50">
+									<td colspan="6" class="px-4 py-4">
 										<div class="space-y-3">
-											<div class="text-xs text-gray-500 font-mono break-all">
-												ID: {job.job_id}
+											<!-- Job ID + live indicator -->
+											<div class="flex items-center justify-between">
+												<span class="text-xs text-gray-600 font-mono">{displayJob.job_id}</span>
+												{#if displayJob.status === 'running'}
+													<span class="flex items-center gap-1.5 text-xs text-blue-400">
+														<span class="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse"></span>
+														live · polling every 2s
+													</span>
+												{/if}
 											</div>
-											{#if job.stdout}
+
+											<!-- stdout -->
+											{#if displayJob.stdout}
 												<div>
 													<div class="text-xs text-gray-500 mb-1">stdout</div>
-													<pre class="text-xs bg-gray-950 rounded-lg p-3 text-green-300 overflow-x-auto max-h-48 overflow-y-auto">{job.stdout}</pre>
+													<pre class="text-xs bg-gray-950 rounded-lg p-3 text-green-300 overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap">{displayJob.stdout}</pre>
 												</div>
 											{/if}
-											{#if job.stderr}
+
+											<!-- stderr -->
+											{#if displayJob.stderr}
 												<div>
 													<div class="text-xs text-gray-500 mb-1">stderr</div>
-													<pre class="text-xs bg-gray-950 rounded-lg p-3 text-red-300 overflow-x-auto max-h-48 overflow-y-auto">{job.stderr}</pre>
+													<pre class="text-xs bg-gray-950 rounded-lg p-3 text-red-300 overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap">{displayJob.stderr}</pre>
 												</div>
 											{/if}
-											{#if !job.stdout && !job.stderr}
-												<div class="text-xs text-gray-600 italic">No output captured yet.</div>
+
+											{#if !displayJob.stdout && !displayJob.stderr}
+												<div class="text-xs text-gray-600 italic">
+													{displayJob.status === 'running' ? 'Waiting for output...' : 'No output captured.'}
+												</div>
 											{/if}
 										</div>
 									</td>

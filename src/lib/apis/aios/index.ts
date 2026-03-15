@@ -21,7 +21,7 @@ export interface Job {
 	action: string;
 	command: string[];
 	payload: Record<string, unknown>;
-	status: 'created' | 'running' | 'success' | 'failed' | 'failed_to_start';
+	status: 'created' | 'running' | 'success' | 'failed' | 'failed_to_start' | 'cancelled';
 	created_at: string;
 	updated_at: string;
 	pid: number | null;
@@ -65,6 +65,9 @@ async function post<T>(path: string, body: unknown = {}): Promise<T> {
 export const getDashboard = () => get<DashboardResponse>('/dashboard');
 export const getHealth = () => get<HealthResponse>('/health');
 export const getJobs = (limit = 50) => get<Job[]>(`/jobs?limit=${limit}`);
+export const getJob = (jobId: string) => get<Job>(`/jobs/${jobId}`);
 export const getTools = () => get<Tool[]>('/tools');
 export const launchFactory = (factory: string, body: unknown = {}) =>
 	post<Job>(`/launch/${factory}`, body);
+export const cancelJob = (jobId: string) =>
+	post<{ status: string; job_id: string }>(`/jobs/${jobId}/cancel`);
